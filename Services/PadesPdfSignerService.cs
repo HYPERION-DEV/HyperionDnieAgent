@@ -3,8 +3,12 @@ using System.Security.Cryptography.X509Certificates;
 using HyperionDnieAgent.Models;
 using iText.Forms.Form.Element;
 using iText.IO.Font.Constants;
+using iText.IO.Image;
 using iText.Kernel.Font;
 using iText.Kernel.Pdf;
+using iText.Layout.Borders;
+using iText.Layout.Element;
+using iText.Layout.Properties;
 using iText.Signatures;
 using Org.BouncyCastle.Asn1;
 using Org.BouncyCastle.Asn1.Cms;
@@ -24,6 +28,8 @@ namespace HyperionDnieAgent.Services;
 
 public sealed class PadesPdfSignerService
 {
+    private const int MaxStampBase64Length = 300_000; // ~200 KB decodificados
+
     /// <summary>
     /// Generador de SignedAttributes que preserva exactamente nuestros atributos PAdES-BASELINE-B
     /// y evita que DefaultSignedAttributeTableGenerator agregue Pkcs9AtSigningTime automáticamente.
@@ -197,7 +203,25 @@ public sealed class PadesPdfSignerService
         var signer = new PdfSigner(reader, outputStream, new StampingProperties().UseAppendMode());
 
         int targetPage = Math.Max(1, Math.Min(cfg.Page, signer.GetDocument().GetNumberOfPages()));
-        var rect = new PdfRect(cfg.X, cfg.Y, cfg.Width, cfg.Height);
+
+        // Tamaño de letra configurable (4 a 14 pt)
+        float fontSize = cfg.FontSize > 0 ? Math.Clamp(cfg.FontSize, 4.0f, 14.0f) : 6.5f;
+
+        // El sello mantiene su tamaño original fijo (no crece ni se encoge con la letra)
+        float stampColWidth = cfg.Width * 0.40f;
+        float stampMaxHeight = Math.Max(1f, cfg.Height - 4f);
+
+        // Misma fórmula que PdfSignatureCanvas.tsx: escala solo cuando la letra pasa de 6.5 pt
+        float textScale = Math.Max(1.0f, fontSize / 6.5f);
+        float textColWidth = (cfg.Width - stampColWidth) * textScale;
+
+        // Recuadro final expandido para evitar recortes
+        float finalWidth = stampColWidth + textColWidth;
+        float finalHeight = cfg.Height * textScale;
+
+        // Mantiene anclada la esquina superior izquierda donde el usuario soltó la firma
+        float topY = cfg.Y + cfg.Height;
+        var rect = new PdfRect(cfg.X, topY - finalHeight, finalWidth, finalHeight);
 
         signer.SetFieldName(fieldName);
         signer.SetReason(cfg.Reason);
@@ -205,16 +229,89 @@ public sealed class PadesPdfSignerService
         signer.SetPageRect(rect);
         signer.SetPageNumber(targetPage);
 
-        // Sello visual limpio sin fecha
-        var appearance = new SignatureFieldAppearance(fieldName)
-            .SetContent(
-                $"FIRMADO DIGITALMENTE CON DNIe\n" +
-                $"Titular: {certInfo.SubjectName}\n" +
-                $"DNI: {certInfo.Dni}\n" +
-                $"Ley N° 27269 — Documento con Validez Legal"
-            );
-        appearance.SetFont(PdfFontFactory.CreateFont(StandardFonts.HELVETICA));
-        appearance.SetFontSize(6.5f);
+        // Hora local de Perú en formato exacto de ReFirma: dd/MM/yyyy HH:mm:ss-0500
+        var peruTime = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(-5));
+        string formattedDate = peruTime.ToString("dd/MM/yyyy HH:mm:ss'-0500'");
+
+        // Formato exacto tipo ReFirma: incluye FIR DNI hard en el nombre
+        var signerDisplay = $"{certInfo.SubjectName} FIR {certInfo.Dni} hard";
+
+        var signatureText =
+            $"Firmado digitalmente por:\n" +
+            $"{signerDisplay}\n" +
+            $"Motivo: {cfg.Reason}\n" +
+            $"Fecha: {formattedDate}";
+
+        var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+        var appearance = new SignatureFieldAppearance(fieldName);
+
+        // Párrafo con interlineado cómodo y sin márgenes
+        var textParagraph = new Paragraph(signatureText)
+            .SetFont(font)
+            .SetFontSize(fontSize)
+            .SetMultipliedLeading(1.2f)
+            .SetMargin(0);
+
+        if (!string.IsNullOrWhiteSpace(cfg.StampImageBase64))
+        {
+            var cleanImgB64 = cfg.StampImageBase64.Contains("base64,")
+                ? cfg.StampImageBase64.Split("base64,")[1]
+                : cfg.StampImageBase64;
+
+            cleanImgB64 = cleanImgB64.Trim();
+
+            if (cleanImgB64.Length > MaxStampBase64Length)
+            {
+                throw new DnieHardwareException(
+                    "IMAGE_TOO_LARGE",
+                    "La imagen del sello es demasiado pesada. Usa un PNG optimizado."
+                );
+            }
+
+            try
+            {
+                byte[] imgBytes = Convert.FromBase64String(cleanImgB64);
+                ImageData imageData = ImageDataFactory.Create(imgBytes);
+
+                var logoImg = new iText.Layout.Element.Image(imageData)
+                    .SetMaxWidth(Math.Max(1f, stampColWidth - 4f))
+                    .SetMaxHeight(stampMaxHeight)
+                    .SetAutoScale(true);
+
+                // Tabla de ancho fijo con las dimensiones finales ya escaladas
+                var layoutTable = new Table(UnitValue.CreatePointArray(new float[] { stampColWidth, textColWidth }))
+                    .SetFixedLayout()
+                    .SetWidth(finalWidth)
+                    .SetHeight(finalHeight)
+                    .SetBorder(Border.NO_BORDER);
+
+                layoutTable.AddCell(new Cell()
+                    .Add(logoImg)
+                    .SetBorder(Border.NO_BORDER)
+                    .SetVerticalAlignment(VerticalAlignment.MIDDLE)
+                    .SetHorizontalAlignment(iText.Layout.Properties.HorizontalAlignment.CENTER)
+                    .SetPadding(1f));
+
+                layoutTable.AddCell(new Cell()
+                    .Add(textParagraph)
+                    .SetBorder(Border.NO_BORDER)
+                    .SetVerticalAlignment(VerticalAlignment.MIDDLE)
+                    .SetPaddingLeft(3f)
+                    .SetPaddingRight(1f)
+                    .SetPaddingTop(0f)
+                    .SetPaddingBottom(0f));
+
+                appearance.SetContent(new Div().Add(layoutTable));
+            }
+            catch
+            {
+                appearance.SetContent(new Div().Add(textParagraph));
+            }
+        }
+        else
+        {
+            appearance.SetContent(new Div().Add(textParagraph));
+        }
 
         signer.SetSignatureAppearance(appearance);
 

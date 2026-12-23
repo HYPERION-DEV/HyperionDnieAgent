@@ -51,6 +51,14 @@ public class SignVisualConfig
 
     [JsonPropertyName("location")]
     public string Location { get; set; } = "Perú";
+
+    // Nuevo: Imagen PNG/JPG del sello (96x96 px) en Base64 enviada en memoria por la web
+    [JsonPropertyName("stampImageBase64")]
+    public string? StampImageBase64 { get; set; }
+
+    // Nuevo: Tamaño de fuente para el texto de razón y ubicación (en puntos)
+    [JsonPropertyName("fontSize")]
+    public float FontSize { get; set; } = 6.5f;
 }
 
 public class DnieCertificateInfo

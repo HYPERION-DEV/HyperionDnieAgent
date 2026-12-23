@@ -137,34 +137,21 @@ public sealed class Pkcs11DnieService
                 }
             }
 
-            var chainList = new List<X509Certificate2>();
-            using (var x509Chain = new X509Chain())
-            {
-                x509Chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                x509Chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllFlags;
-                x509Chain.Build(winCert);
-
-                foreach (var element in x509Chain.ChainElements)
-                {
-                    chainList.Add(new X509Certificate2(element.Certificate));
-                }
-            }
-
-            if (chainList.Count == 0)
-            {
-                chainList.Add(new X509Certificate2(winCert));
-            }
+            var chainCerts = ReniecChainHelper.BuildFullChain(winCert);
 
             try
             {
                 var certInfo = BuildCertInfo(winCert, "Hyperion Intellireader (DNIe 3.0)");
-                return signCallback(winCert, chainList.ToArray(), SignRawBytes, certInfo);
+                return signCallback(winCert, chainCerts, SignRawBytes, certInfo);
             }
             finally
             {
-                foreach (var c in chainList)
+                foreach (var c in chainCerts)
                 {
-                    c.Dispose();
+                    if (!ReferenceEquals(c, winCert))
+                    {
+                        c.Dispose();
+                    }
                 }
             }
         }
